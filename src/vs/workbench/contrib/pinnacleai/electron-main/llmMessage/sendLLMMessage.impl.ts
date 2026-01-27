@@ -759,6 +759,15 @@ const sendGeminiChat = async ({
 		: undefined
 
 	// instance
+	// Debug: Log API key prefix to help diagnose issues (first 8 chars + length)
+	const apiKeyForLogging = thisConfig.apiKey ? `${thisConfig.apiKey.substring(0, 8)}... (${thisConfig.apiKey.length} chars)` : 'EMPTY';
+	console.log(`[Gemini] Using API key: ${apiKeyForLogging}`);
+
+	if (!thisConfig.apiKey || thisConfig.apiKey.trim().length === 0) {
+		onError({ message: 'Gemini API key is empty. Please set it in Pinnacle AI Settings.', fullError: null });
+		return;
+	}
+
 	const genAI = new GoogleGenAI({ apiKey: thisConfig.apiKey });
 
 

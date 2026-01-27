@@ -300,8 +300,8 @@ class PinnacleSettingsService extends Disposable implements IPinnacleSettingsSer
 			const state = JSON.parse(stateStr) as PinnacleSettingsState
 
 			// Decrypt any stored API keys before using them in memory.
-			// We always store encrypted values (see setSettingOfProvider),
-			// but the rest of the app expects plaintext at runtime.
+			// IMPORTANT: runtime state should always contain PLAINTEXT keys.
+			// We only encrypt when persisting to storage (see _storeState).
 			for (const providerName of providerNames) {
 				const settingsAtProvider = state.settingsOfProvider?.[providerName] as any;
 				if (!settingsAtProvider) {
@@ -310,13 +310,42 @@ class PinnacleSettingsService extends Disposable implements IPinnacleSettingsSer
 
 				const apiKey = settingsAtProvider.apiKey;
 				if (typeof apiKey === 'string' && apiKey.length > 0) {
-					try {
-						const decrypted = await this._encryptionService.decrypt(apiKey);
-						settingsAtProvider.apiKey = decrypted;
-					} catch {
-						// If decryption fails, assume the value is already plaintext
-						// and leave it as-is to avoid breaking existing configs.
+					// Check if it's already a plaintext key (starts with common prefixes)
+					const looksLikePlaintextKey = /^(sk-|AIza|gsk_|xai-|api-)/i.test(apiKey.trim());
+
+					// Check if it looks like JSON (encrypted blob)
+					const looksLikeJSON = apiKey.trim().startsWith('{') || apiKey.trim().startsWith('[');
+
+					if (looksLikePlaintextKey) {
+						// Already plaintext, use it as-is
+						settingsAtProvider.apiKey = apiKey.trim();
+					} else if (looksLikeJSON) {
+						// Looks like encrypted JSON blob, try to decrypt
+						try {
+							const decrypted = await this._encryptionService.decrypt(apiKey);
+							if (typeof decrypted === 'string' && decrypted.length > 0 && /^(sk-|AIza|gsk_|xai-|api-)/i.test(decrypted.trim())) {
+								settingsAtProvider.apiKey = decrypted.trim();
+							} else {
+								// Decryption succeeded but result doesn't look like a valid key, clear it
+								console.warn(`[PinnacleAI] Decrypted API key for ${providerName} doesn't look valid, clearing it.`);
+								settingsAtProvider.apiKey = '';
+							}
+						} catch (e) {
+							// Decryption failed - this is likely corrupted data, clear it
+							console.warn(`[PinnacleAI] Failed to decrypt API key for ${providerName}, clearing it. Error:`, e);
+							settingsAtProvider.apiKey = '';
+						}
+					} else {
+						// Doesn't look like plaintext or JSON - might be corrupted, clear it
+						console.warn(`[PinnacleAI] API key for ${providerName} has unexpected format, clearing it.`);
+						settingsAtProvider.apiKey = '';
 					}
+				} else if (typeof apiKey === 'string' && apiKey.length === 0) {
+					// Already empty, ensure it stays empty
+					settingsAtProvider.apiKey = '';
+				} else if (apiKey !== undefined && apiKey !== null) {
+					// Unexpected type, clear it
+					settingsAtProvider.apiKey = '';
 				}
 			}
 
@@ -328,13 +357,44 @@ class PinnacleSettingsService extends Disposable implements IPinnacleSettingsSer
 	}
 
 	private async _storeState() {
-		this._storageService.store(PINNACLEAI_SETTINGS_STORAGE_KEY, JSON.stringify(this.state), StorageScope.APPLICATION, StorageTarget.USER)
+		// Persist state with API keys encrypted, but keep runtime state plaintext.
+		const stateToStore: PinnacleSettingsState = deepClone(this.state);
+
+		for (const providerName of providerNames) {
+			const settingsAtProvider = (stateToStore.settingsOfProvider as any)?.[providerName];
+			if (!settingsAtProvider) {
+				continue;
+			}
+
+			const apiKey = settingsAtProvider.apiKey;
+			if (typeof apiKey !== 'string' || apiKey.length === 0) {
+				settingsAtProvider.apiKey = '';
+				continue;
+			}
+
+			// Only encrypt plaintext-ish keys. If it's already an encrypted JSON blob, leave as-is.
+			const trimmed = apiKey.trim();
+			const looksLikeJSON = trimmed.startsWith('{') || trimmed.startsWith('[');
+			if (looksLikeJSON) {
+				continue;
+			}
+
+			try {
+				settingsAtProvider.apiKey = await this._encryptionService.encrypt(trimmed);
+			} catch (e) {
+				// If encryption fails, do not persist the key rather than persisting plaintext.
+				console.warn(`[PinnacleAI] Failed to encrypt API key for ${providerName}; clearing before store. Error:`, e);
+				settingsAtProvider.apiKey = '';
+			}
+		}
+
+		this._storageService.store(PINNACLEAI_SETTINGS_STORAGE_KEY, JSON.stringify(stateToStore), StorageScope.APPLICATION, StorageTarget.USER)
 	}
 
 	setSettingOfProvider: SetSettingOfProviderFn = async (providerName, settingName, newVal) => {
-		// if we're setting an API key, encrypt it
+		// Keep API keys PLAINTEXT in memory; encryption happens in _storeState().
 		if (settingName === 'apiKey' && typeof newVal === 'string') {
-			newVal = await this._encryptionService.encrypt(newVal) as any
+			newVal = newVal.trim() as any
 		}
 
 		const newState: PinnacleSettingsState = {
